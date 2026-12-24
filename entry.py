@@ -8,11 +8,12 @@ from collections import Counter,defaultdict
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
-def build(city,cov_t=None,det_t=1.38,cut_t=0.030,N=140,spacing=1.5,verbose=False):
+def build(city,cov_t=None,det_t=1.38,cut_t=0.025,N=170,spacing=1.35,verbose=False):
     people=np.array(city['people'],float); peaks=np.array(city['peaks'],float); tot=people[:,2].sum()
     if cov_t is None:
         conc=people[people[:,2]>=2000,2].sum()/tot
-        cov_t=float(np.clip(conc+0.07,0.60,0.79))
+        cov_t=float(np.clip(conc+0.05,0.56,0.78))
+        if tot<3.5e6: det_t,cut_t=1.45,0.07
     tree=cKDTree(people[:,:2]); lists=tree.query_ball_point(people[:,:2],1.5)
     sm=np.array([people[l,2].sum() for l in lists])
     nodes=list(peaks); peak_idx=list(range(len(peaks))); covered=np.zeros(len(people),bool)
@@ -138,66 +139,107 @@ def build(city,cov_t=None,det_t=1.38,cut_t=0.030,N=140,spacing=1.5,verbose=False
     net["_state"]=(nodes,E,L,cell_lists,alive,count,peak_idx,people,tot,cov_t,det_t,cut_t)
     return net
 
-def improve(net,iters=40000,seed=1):
+def improve(net,iters=160000,seed=1,T0=6.0):
     nodes,E,L,cell_lists,alive,count,peak_idx,people,tot,cov_t,det_t,cut_t=net.pop("_state")
-    alive=alive.copy();count=count.copy();peaks=nodes[peak_idx]
+    alive=alive.copy();count=count.copy();peaks=nodes[peak_idx];n=len(nodes)
     straight=np.array([[np.hypot(*(peaks[i]-peaks[j])) for j in range(len(peaks))] for i in range(len(peaks))])
+    iu=np.triu_indices(len(peaks),1); inv=1.0/straight[iu]
+    pop=people[:,2]
+    cov_pop=float(pop[count>0].sum()); length=float(L[alive].sum())
+    adj=[[] for _ in range(n)]
     def metrics():
         ei=np.where(alive)[0]
-        G=nx.Graph();G.add_nodes_from(range(len(nodes)))
-        for e in ei:G.add_edge(int(E[e,0]),int(E[e,1]),km=float(L[e]))
-        comp=nx.node_connected_component(G,0)
-        if any(p not in comp for p in peak_idx):return None
         rows=np.r_[E[ei,0],E[ei,1]];cols=np.r_[E[ei,1],E[ei,0]];w=np.r_[L[ei],L[ei]]
-        D=dijkstra(csr_matrix((w,(rows,cols)),shape=(len(nodes),len(nodes))),indices=peak_idx)
-        det=np.mean([D[i,peak_idx[j]]/straight[i,j] for i in range(len(peaks)) for j in range(i+1,len(peaks))])
-        length=float(L[alive].sum())
-        bridges=list(nx.bridges(G.subgraph(comp)))
-        H=nx.Graph();H.add_nodes_from(comp);H.add_edges_from(G.subgraph(comp).edges);H.remove_edges_from(bridges)
-        part={u:i for i,c in enumerate(nx.connected_components(H)) for u in c}
-        held=Counter(part[p] for p in peak_idx);T=nx.Graph()
-        for u,v in bridges:T.add_edge(part[u],part[v],km=G[u][v]['km'])
-        cutkm=0
-        for c in nx.connected_components(T):
-            root=next(iter(c));total=sum(held[i] for i in c);par=dict((ch,pa) for pa,ch in nx.dfs_edges(T,root));below={}
-            for u in nx.dfs_postorder_nodes(T,root):
-                below[u]=below.get(u,0)+held.get(u,0)
-                if u in par:
-                    below[par[u]]=below.get(par[u],0)+below[u]
-                    if 0<below[u]<total:cutkm+=T[u][par[u]]['km']
-        seen=np.zeros(len(people),bool)
+        D=dijkstra(csr_matrix((w,(rows,cols)),shape=(n,n)),indices=peak_idx)
+        Dp=D[:,peak_idx]
+        if not np.isfinite(Dp).all(): return None
+        det=float((Dp[iu]*inv).mean())
+        # bridges via DFS lowlink
+        adj=[[] for _ in range(n)]
         for e in ei:
-            if E[e,0] in comp: seen[cell_lists[e]]=True
-        cov=people[seen,2].sum()/tot
-        return length,float(det),cutkm/length,cov
+            a,b=int(E[e,0]),int(E[e,1]);adj[a].append((b,e));adj[b].append((a,e))
+        disc=[-1]*n;low=[0]*n;timer=[0];bridges=[]
+        def dfs(u,pe):
+            disc[u]=low[u]=timer[0];timer[0]+=1
+            for v,e in adj[u]:
+                if e==pe: continue
+                if disc[v]==-1:
+                    dfs(v,e);low[u]=min(low[u],low[v])
+                    if low[v]>disc[u]: bridges.append(e)
+                else: low[u]=min(low[u],disc[v])
+        dfs(0,-1)
+        disc_len=float(sum(L[e] for e in ei if disc[int(E[e,0])]==-1))
+        # components without bridges
+        part=[-1]*n;comp=0;bset=set(bridges)
+        for s in range(n):
+            if disc[s]==-1 or part[s]!=-1: continue
+            stack=[s];part[s]=comp
+            while stack:
+                u=stack.pop()
+                for v,e in adj[u]:
+                    if e in bset or part[v]!=-1: continue
+                    part[v]=comp;stack.append(v)
+            comp+=1
+        held=Counter(part[p] for p in peak_idx)
+        # bridge tree cutoff
+        tadj=defaultdict(list)
+        for e in bridges:
+            a,b=part[int(E[e,0])],part[int(E[e,1])];tadj[a].append((b,e));tadj[b].append((a,e))
+        total_peaks=len(peak_idx);cutkm=0.0;seen=set()
+        for s in list(tadj):
+            if s in seen: continue
+            order=[];stack=[(s,-1)];seen.add(s);par={}
+            while stack:
+                u,pe=stack.pop();order.append(u)
+                for v,e in tadj[u]:
+                    if e==pe or v in seen: continue
+                    seen.add(v);par[v]=(u,e);stack.append((v,e))
+            below={u:held.get(u,0) for u in order}
+            for u in reversed(order):
+                if u in par:
+                    pu,e=par[u];below[pu]+=below[u]
+                    if 0<below[u]<total_peaks: cutkm+=L[e]
+        return length,det,cutkm/length,cov_pop/tot,disc_len
     def obj(m):
         if m is None:return 1e9
-        length,det,cut,cov=m
-        return length+25000*max(0,cov_t-cov)+9000*max(0,det-det_t)+40000*max(0,cut-cut_t)
-    cur=metrics();cur_o=obj(cur);best_o=cur_o;best_alive=alive.copy()
+        length_,det,cut,cov,disc=m
+        return length_+30000*max(0,cov_t-cov)+12000*max(0,det-det_t)+50000*max(0,cut-cut_t)+20*disc
+    cur=metrics();cur_o=obj(cur);best_o=cur_o;best_alive=alive.copy();best_m=cur
+    pass
     rng=np.random.default_rng(seed)
     for it in range(iters):
         alive_idx=np.where(alive)[0];dead_idx=np.where(~alive)[0]
         r=rng.random()
         if r<0.45: moves=[(int(rng.choice(alive_idx)),False)]
-        elif r<0.65: moves=[(int(rng.choice(dead_idx)),True)]
-        else: moves=[(int(rng.choice(dead_idx)),True),(int(rng.choice(alive_idx)),False)]
-            # sometimes remove second
-        if r>=0.85: moves.append((int(rng.choice(alive_idx)),False))
+        elif r<0.62: moves=[(int(rng.choice(dead_idx)),True)]
+        elif r<0.9: moves=[(int(rng.choice(dead_idx)),True),(int(rng.choice(alive_idx)),False)]
+        else: moves=[(int(rng.choice(dead_idx)),True),(int(rng.choice(alive_idx)),False),(int(rng.choice(alive_idx)),False)]
         changed=[]
         for ei,val in moves:
             if alive[ei]!=val:
-                alive[ei]=val;count[cell_lists[ei]]+=1 if val else -1;changed.append((ei,val))
+                alive[ei]=val;changed.append((ei,val))
+                idx=cell_lists[ei]
+                if val:
+                    length+=L[ei];cov_pop+=float(pop[idx[count[idx]==0]].sum());count[idx]+=1
+                else:
+                    length-=L[ei];count[idx]-=1;cov_pop-=float(pop[idx[count[idx]==0]].sum())
         m=metrics();o=obj(m)
-        T=8*(1-it/iters)+0.5
+        cyc=40000;T=(T0*(0.55**(it//cyc)))*(1-(it%cyc)/cyc)+0.3
         if o<cur_o or rng.random()<np.exp(-(o-cur_o)/T):
             cur,cur_o=m,o
         else:
-            for ei,val in changed:
-                alive[ei]=not val;count[cell_lists[ei]]+=-1 if val else 1
-        if cur_o<best_o: best_o=cur_o;best_alive=alive.copy()
+            for ei,val in reversed(changed):
+                idx=cell_lists[ei]
+                if val:
+                    length-=L[ei];count[idx]-=1;cov_pop-=float(pop[idx[count[idx]==0]].sum())
+                else:
+                    length+=L[ei];cov_pop+=float(pop[idx[count[idx]==0]].sum());count[idx]+=1
+                alive[ei]=not val
+        if cur_o<best_o: best_o=cur_o;best_alive=alive.copy();best_m=cur
+        pass
     alive[:]=best_alive
-    G=nx.Graph();G.add_nodes_from(range(len(nodes)))
+    pass
+    G=nx.Graph();G.add_nodes_from(range(n))
     for ei in np.where(alive)[0]:G.add_edge(int(E[ei,0]),int(E[ei,1]))
     comp=nx.node_connected_component(G,0)
     return {"nodes":nodes.tolist(),"links":[[int(E[ei,0]),int(E[ei,1])] for ei in np.where(alive)[0] if E[ei,0] in comp],"peaks":peak_idx}
